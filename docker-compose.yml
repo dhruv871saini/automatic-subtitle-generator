@@ -1,0 +1,68 @@
+x-app: &app
+  build:
+    context: .
+    args:
+      INSTALL_VAD: ${INSTALL_VAD:-false}
+  env_file: .env
+  environment:                       # inside Docker, use service names, not localhost
+    DATABASE_URL: postgresql://app:app@postgres:5432/subtitles
+    RABBITMQ_URL: amqp://app:app@rabbitmq:5672/
+    MEDIA_DIR: /data
+  volumes:
+    - media:/data                    # API and worker MUST share the same media volume
+  depends_on:
+    postgres:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: subtitles
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d subtitles"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: app     # the default 'guest' user only works from localhost
+      RABBITMQ_DEFAULT_PASS: app
+    ports:
+      - "5672:5672"                  # AMQP
+      - "15672:15672"                # management UI: http://localhost:15672 (app / app)
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-custom.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    <<: *app
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: python -m app.mq.consumer
+    stop_grace_period: 120s          # lets the current job finish on shutdown
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  rabbitmq_data:
+  media:
